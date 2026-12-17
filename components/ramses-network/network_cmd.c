@@ -10,6 +10,7 @@
 #include "cmd.h"
 #include "network_cmd.h"
 
+#include "ramses-mqtt.h"
 #include "ramses_network.h"
 
 /*********************************************************
@@ -19,7 +20,7 @@
 static int mqtt_cmd_broker( int argc, char **argv ) {
 
   if( argc>1 )
-	  NET_set_mqtt_broker( argv[1] );
+    NET_set_mqtt_broker( argv[1] );
 
   return 0;
 }
@@ -27,7 +28,7 @@ static int mqtt_cmd_broker( int argc, char **argv ) {
 static int mqtt_cmd_user( int argc, char **argv ) {
 
   if( argc>1 )
-	  NET_set_mqtt_user( argv[1] );
+    NET_set_mqtt_user( argv[1] );
 
   return 0;
 }
@@ -35,7 +36,14 @@ static int mqtt_cmd_user( int argc, char **argv ) {
 static int mqtt_cmd_password( int argc, char **argv ) {
 
   if( argc>1 )
-	  NET_set_mqtt_password( argv[1] );
+    NET_set_mqtt_password( argv[1] );
+
+  return 0;
+}
+
+static int mqtt_cmd_restart( int argc, char **argv ) {
+
+  ramses_mqtt_restart();
 
   return 0;
 }
@@ -58,6 +66,12 @@ static esp_console_cmd_t const mqtt_cmds[] = {
     .help = "Set MQTT <Password>",
     .hint = NULL,
     .func = &mqtt_cmd_password,
+  },
+  {
+    .command = "restart",
+    .help = "Restart MQTT client",
+    .hint = NULL,
+    .func = &mqtt_cmd_restart,
   },
   // List termination
   { NULL_COMMAND }

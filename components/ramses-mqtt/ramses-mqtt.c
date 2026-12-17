@@ -31,13 +31,14 @@ static const char *TAG = "MQTT";
  * States
  */
 #define MQTT_STATE_LIST \
-  MQTT_STATE( MQTT_IDLE,	      "Idle" ) \
+  MQTT_STATE( MQTT_IDLE,          "Idle" ) \
   MQTT_STATE( MQTT_WAIT,          "Wait" ) \
   MQTT_STATE( MQTT_START,         "Start" ) \
   MQTT_STATE( MQTT_STARTING,      "Starting" ) \
   MQTT_STATE( MQTT_CONNECTED,     "Connected" ) \
   MQTT_STATE( MQTT_ACTIVE,        "Active" ) \
   MQTT_STATE( MQTT_DISCONNECTED,  "Disconnected" ) \
+  MQTT_STATE( MQTT_ERROR,         "Error" ) \
 
 #define MQTT_STATE( _e, _t ) _e,
 enum mqtt_state {
@@ -72,6 +73,8 @@ struct mqtt_data {
   esp_mqtt_client_handle_t client;
 
   uint8_t info;
+  uint8_t error;
+  uint8_t restart;
 };
 
 static struct mqtt_data *mqtt_ctxt( void ) {
@@ -91,6 +94,8 @@ static struct mqtt_data *mqtt_ctxt( void ) {
     },
     .client = NULL,
     .info = 0,
+    .error = 0,
+    .restart = 0,
   };
 
   static struct mqtt_data *ctxt = NULL;
@@ -133,6 +138,8 @@ static bool mqtt_broker_configured( struct mqtt_data *ctxt ) {
     ctxt->cfg.broker.address.uri = uri;
     ctxt->cfg.credentials.username = user;
     ctxt->cfg.credentials.authentication.password = password;
+    if( ctxt->client )
+      esp_mqtt_set_config( ctxt->client, &ctxt->cfg );
   }
 
   return res;
@@ -357,7 +364,6 @@ static void mqtt_event_handler( void *handler_args, esp_event_base_t base, int32
 
   case MQTT_EVENT_DISCONNECTED:
     ESP_LOGI(TAG, "MQTT_EVENT_DISCONNECTED");
-    printf("# MQTT: Disconnected\n");
     mqtt_set_state( ctxt, MQTT_DISCONNECTED );
     break;
 
@@ -378,12 +384,23 @@ static void mqtt_event_handler( void *handler_args, esp_event_base_t base, int32
     break;
 
   case MQTT_EVENT_ERROR:
-    ESP_LOGI(TAG, "MQTT_EVENT_ERROR");
-    if( event->error_handle->error_type==MQTT_ERROR_TYPE_TCP_TRANSPORT ) {
+    ESP_LOGI(TAG, "MQTT_EVENT_ERROR type=%d", event->error_handle->error_type );
+    switch( event->error_handle->error_type ) {
+    case MQTT_ERROR_TYPE_TCP_TRANSPORT:
       log_error_if_nonzero("reported from esp-tls", event->error_handle->esp_tls_last_esp_err);
       log_error_if_nonzero("reported from tls stack", event->error_handle->esp_tls_stack_err);
       log_error_if_nonzero("captured as transport's socket errno",  event->error_handle->esp_transport_sock_errno);
       ESP_LOGI(TAG, "Last errno string (%s)", strerror(event->error_handle->esp_transport_sock_errno));
+      break;
+
+    case MQTT_ERROR_TYPE_CONNECTION_REFUSED:
+      ESP_LOGI(TAG, "Broker refused connection connect return=%d", event->error_handle->connect_return_code );
+      ctxt->error = 1;
+      // we'll get a DISCONNECTED event now
+      break;
+
+    default:
+      break;
     }
     break;
 
@@ -398,19 +415,24 @@ static void mqtt_state_machine( struct mqtt_data *ctxt ) {
   switch( ctxt->state ){
 
   case MQTT_IDLE:
-    if( ctxt->topic[0]=='\0' ) {
+    // Don't do anything if mqtt not configured
+    if( !mqtt_broker_configured( ctxt ) )
+      break;
+
+    // One time stuff we might have to wait for
+    if( ctxt->topic[0]=='\0' ) { 
+      // Need gateway device ID
       char const *dev = device();
       if( dev[0]!='\0' ) {
         sprintf( ctxt->topic,"%s/%s",ctxt->root,dev );
         ESP_LOGI( TAG, "Set topic <%s>",ctxt->topic );
       } 
-    } else if( ctxt->client==NULL ) {
-      if( mqtt_broker_configured( ctxt ) ) {
-        ctxt->client = esp_mqtt_client_init( &ctxt->cfg );
+    } else { // ok to initialise client now
+      ctxt->client = esp_mqtt_client_init( &ctxt->cfg );
+      if( ctxt->client != NULL ) {
+        esp_mqtt_client_register_event( ctxt->client, ESP_EVENT_ANY_ID, mqtt_event_handler, ctxt );
+        mqtt_set_state( ctxt,MQTT_WAIT );
       }
-    } else {
-      esp_mqtt_client_register_event( ctxt->client, ESP_EVENT_ANY_ID, mqtt_event_handler, ctxt );
-      mqtt_set_state( ctxt,MQTT_WAIT );
     }
     break;
 
@@ -420,14 +442,22 @@ static void mqtt_state_machine( struct mqtt_data *ctxt ) {
     break;
 
   case MQTT_START:
-    ctxt->info = 0;
-    ESP_LOGI( TAG, "Connecting to %s",ctxt->cfg.broker.address.uri );
-    printf("# MQTT: Connecting to %s\n",ctxt->cfg.broker.address.uri );
-    esp_mqtt_client_start( ctxt->client );
-    mqtt_set_state( ctxt,MQTT_STARTING );
+    if( mqtt_broker_configured( ctxt ) ) {  // Possible reconfiguration of broker details
+      ctxt->info = 0;
+      ctxt->error = 0;
+      ctxt->restart = 0;
+      ESP_LOGI( TAG, "Connecting to %s",ctxt->cfg.broker.address.uri );
+      printf("# MQTT: Connecting to %s\n",ctxt->cfg.broker.address.uri );
+      esp_mqtt_client_start( ctxt->client );
+      mqtt_set_state( ctxt,MQTT_STARTING );
+    }
     break;
 
   case MQTT_STARTING:
+    if( ctxt->restart ) {
+      esp_mqtt_client_stop( ctxt->client );
+      mqtt_set_state( ctxt,MQTT_ERROR );
+    }
     break;
 
   case MQTT_CONNECTED:
@@ -442,11 +472,25 @@ static void mqtt_state_machine( struct mqtt_data *ctxt ) {
   case MQTT_ACTIVE:
     if( ctxt->info<INFO_MAX )
       mqtt_publish_info( ctxt );
+    if( ctxt->restart ) {
+      esp_mqtt_client_stop( ctxt->client );
+      mqtt_set_state( ctxt,MQTT_WAIT );
+    }
     break;
 
   case MQTT_DISCONNECTED:
     esp_mqtt_client_stop( ctxt->client );
-    mqtt_set_state( ctxt,MQTT_WAIT );
+    if( ctxt->error ==0 ) { // OK to reconnect
+      mqtt_set_state( ctxt,MQTT_WAIT );
+    } else { // Must be mis-configured, don't auto reconnect 
+      printf("# MQTT: Failed to connect\n");
+      mqtt_set_state( ctxt,MQTT_ERROR );
+    }
+    break;
+
+  case MQTT_ERROR:
+    if( ctxt->restart )
+      mqtt_set_state( ctxt,MQTT_WAIT );
     break;
 
   default:
@@ -464,6 +508,11 @@ static void Mqtt( void *param ) {
     mqtt_state_machine( ctxt );
     vTaskDelay( 50/portTICK_PERIOD_MS );
   } while(1);
+}
+
+void ramses_mqtt_restart(void){
+  struct mqtt_data *ctxt= mqtt_ctxt();
+  if( ctxt ) ctxt->restart = 1;
 }
 
 MQTT_HNDL ramses_mqtt_init( BaseType_t coreID ) {
