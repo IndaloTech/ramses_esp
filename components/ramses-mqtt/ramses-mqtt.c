@@ -77,16 +77,16 @@ struct mqtt_data {
 static struct mqtt_data *mqtt_ctxt( void ) {
   static struct mqtt_data mqtt = {
     .state = MQTT_IDLE,
-	  .root = CONFIG_MQTT_ROOT,
+    .root = CONFIG_MQTT_ROOT,
     .cfg = {
-    .session = {
-    	.last_will = {
+      .session = {
+        .last_will = {
           .msg = "offline",
           .topic = mqtt.topic,
           .qos = 1,
           .retain = 1,
-    	},
-		  .keepalive=20,
+        },
+        .keepalive=20,
       },
     },
     .client = NULL,
@@ -122,11 +122,11 @@ static bool mqtt_broker_configured( struct mqtt_data *ctxt ) {
 
   res = uri  && uri[0] != '\0';
   if( res ) {  // Have URI, are we trying to authenticate
-	if( user || password ) {
-	  res = user && password; // Need both
-	  if( res ) res = user[0] != '\0';
-	  if( res ) res = password[0] != '\0';
-	}
+    if( user || password ) {
+      res = user && password; // Need both
+      if( res ) res = user[0] != '\0';
+      if( res ) res = password[0] != '\0';
+    }
   }
 
   if( res ) {
@@ -175,7 +175,7 @@ static void publish_version( struct mqtt_data *ctxt, char *topic ) {
 static void mqtt_publish_info( struct mqtt_data *ctxt ) {
   static info_field const publish[INFO_MAX] = {
     [INFO_FW]  = publish_firmware,
-	  [INFO_VER] = publish_version,
+    [INFO_VER] = publish_version,
   };
   if( ctxt->info < INFO_MAX ) {
     char topic[64];
@@ -303,8 +303,8 @@ enum topics {
 
 static void mqtt_process_data( struct mqtt_data *ctxt, esp_mqtt_event_handle_t event ) {
   static struct topic {
-	char const *topic;
-	void (*func)( struct mqtt_data *ctxt, char const *data, int dataLen );
+  char const *topic;
+  void (*func)( struct mqtt_data *ctxt, char const *data, int dataLen );
   } const topic_list[TOPIC_MAX+1] = {
     [TOPIC_TX]  = { "tx",      mqtt_process_tx },
     [TOPIC_CMD] = { "cmd",     mqtt_process_cmd },
@@ -319,7 +319,7 @@ static void mqtt_process_data( struct mqtt_data *ctxt, esp_mqtt_event_handle_t e
   while( topic->topic != NULL ) {
     if( !strncmp( subtopic, topic->topic, strlen(topic->topic) ) ) {
       if( topic->func )
-    	( topic->func )( ctxt, event->data, event->data_len );
+        ( topic->func )( ctxt, event->data, event->data_len );
       break;
     }
     topic++;
@@ -375,7 +375,7 @@ static void mqtt_event_handler( void *handler_args, esp_event_base_t base, int32
 
   case MQTT_EVENT_DATA:
     mqtt_process_data(ctxt, event);
-	break;
+    break;
 
   case MQTT_EVENT_ERROR:
     ESP_LOGI(TAG, "MQTT_EVENT_ERROR");
@@ -428,7 +428,7 @@ static void mqtt_state_machine( struct mqtt_data *ctxt ) {
     break;
 
   case MQTT_STARTING:
-	break;
+    break;
 
   case MQTT_CONNECTED:
     printf("# MQTT: Connected\n");
@@ -461,7 +461,7 @@ static void Mqtt( void *param ) {
   vTaskDelay( 5000/portTICK_PERIOD_MS );
 
   do {
-	  mqtt_state_machine( ctxt );
+    mqtt_state_machine( ctxt );
     vTaskDelay( 50/portTICK_PERIOD_MS );
   } while(1);
 }
