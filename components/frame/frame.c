@@ -20,6 +20,7 @@
 #include <sys/time.h>
 
 #include <driver/uart.h>
+#include <esp_timer.h>
 
 static const char * TAG = "FRM";
 #include "esp_log.h"
@@ -183,7 +184,7 @@ void frame_rx_byte( uint8_t b ) {
     rxFrm.syncBuffer <<= 8;
     rxFrm.syncBuffer |= b;
     if( rxFrm.syncBuffer==syncWord ) {
-      ESP_LOGI( TAG, "SYNCH" );
+      ESP_LOGI( TAG, "RX: SYNCH" );
       rxFrm.raw = msg_rx_start();
       if( rxFrm.raw ) {
         rxFrm.nRaw = rxFrm.raw[0];
@@ -197,15 +198,15 @@ void frame_rx_byte( uint8_t b ) {
   case FRM_RX_MESSAGE:
     if( b == ramses_tlr[0] ) {
 	  rxFrm.state = FRM_RX_DONE;
-      ESP_LOGI( TAG, "DONE raw=%d msg=%d",rxFrm.nBytes, 1 );
+      ESP_LOGI( TAG, "RX: DONE raw=%d msg=%d",rxFrm.nBytes, 1 );
     } else {
-      ESP_LOGD( TAG, "raw[%d]=%02x",rxFrm.nBytes, b );
+      ESP_LOGD( TAG, "RX: raw[%d]=%02x",rxFrm.nBytes, b );
       rxFrm.raw[rxFrm.nBytes++] = b;
 
       if( !manchester_code_valid( b ) ) {
         rxFrm.state = FRM_RX_ABORT;
         rxFrm.msgErr = MSG_MANC_ERR;
-        ESP_LOGE( TAG, "raw[%d]=%02x (MC)",rxFrm.nBytes-1, b );
+        ESP_LOGE( TAG, "RX: raw[%d]=%02x (MC)",rxFrm.nBytes-1, b );
       } else {
         rxFrm.msgByte <<= 4;
         rxFrm.msgByte |= manchester_decode( b );
@@ -214,7 +215,7 @@ void frame_rx_byte( uint8_t b ) {
         if( !rxFrm.count ) {
           rxFrm.msgErr = msg_rx_byte( rxFrm.msgByte );
           if( rxFrm.msgErr != MSG_OK ) {
-            ESP_LOGE( TAG, "raw[%d]=%02x (MSG)",rxFrm.nBytes-1, b );
+            ESP_LOGE( TAG, "RX raw[%d]=%02x (MSG)",rxFrm.nBytes-1, b );
             rxFrm.state = FRM_RX_ABORT;
           }
         }
@@ -249,7 +250,7 @@ static void frame_rx_done(void) {
 
   // Now tell message about the end of frame
   rssi = cc_read_rssi();
-  ESP_LOGI( TAG, "%s: rssi=%3d",__FUNCTION__,rssi );
+  ESP_LOGI( TAG, "RX: rssi=%3d",rssi );
   msg_rx_rssi( rssi );
   msg_rx_end(nBytes,msgErr);
 
@@ -293,7 +294,7 @@ static uint8_t txBits;   // Number of valid bits in shift register
 static uint8_t swap4( uint8_t in ) {
   static uint8_t out[16] = {
     0x0, 0x8, 0x4, 0xC, 0x2, 0xA, 0x6, 0xE,
-	0x1, 0x9, 0x5, 0xD, 0x3, 0xB, 0x7, 0xF
+    0x1, 0x9, 0x5, 0xD, 0x3, 0xB, 0x7, 0xF
   };
 
   return out[ in & 0xF ];
@@ -308,8 +309,20 @@ static uint8_t swap8( uint8_t in ) {
   return out;
 }
 
-static uint8_t tx_data(void) {
-   return cc_write_fifo( tx.data );
+static uint8_t tx_data(uint8_t flush) {
+  uint8_t space = 15;
+
+  static uint8_t n=0;
+  static uint8_t buff[5];
+  buff[n++] = tx.data;
+  if( n==sizeof(buff) ) flush = 1;
+
+  if( flush ) {
+    space = cc_write_fifo( buff, n );
+    n = 0;
+  }
+
+  return space;
 }
 
 static inline void insert_p(void)  { tx.data <<= 1 ; tx.data |= 0x01; }
@@ -326,11 +339,11 @@ static uint8_t tx_byte( uint8_t byte ) { // convert byte to octets
   // so there is one case which generates two octets
   switch( txBits )
   {
-  case 0: insert_ps(); send(6); space = tx_data(); send(2); txBits=2; break;
-  case 2: insert_ps(); send(4); space = tx_data(); send(4); txBits=4; break;
-  case 4: insert_ps(); send(2); space = tx_data(); send(6); // Fall through
-  case 6: insert_ps();          space = tx_data();          txBits=8; break;
-  case 8:              send(8); space = tx_data();          txBits=0; break;
+  case 0: insert_ps(); send(6); space = tx_data(0); send(2); txBits=2; break;
+  case 2: insert_ps(); send(4); space = tx_data(0); send(4); txBits=4; break;
+  case 4: insert_ps(); send(2); space = tx_data(0); send(6); // Fall through
+  case 6: insert_ps();          space = tx_data(0);          txBits=8; break;
+  case 8:              send(8); space = tx_data(1);          txBits=0; break;
   }
 
   return space;
@@ -340,12 +353,12 @@ static void tx_flush( void ) {
   // flush outstanding bits
   if( txBits ) {
     send(8-txBits);
-    tx_data();
+    tx_data(0);
   }
 
   // Leave in SPACE condition
   tx.data = 0xFF;
-  tx_data();
+  tx_data(1);
 }
 
 //-----------------------------------------------------------------
@@ -358,18 +371,74 @@ static enum tx_fifo_state {
   TX_FIFO_WAIT
 } tx_state;
 
+enum tx_fifo_event {
+  TX_FIFO_TIMER,
+  TX_FIFO_GDO0
+};
+
+static esp_timer_handle_t hTimer;
+
+static void IRAM_ATTR TIMER_ISR( void *args ){
+  uint8_t event = TX_FIFO_TIMER;
+  xQueueSendFromISR( tx_isr_queue, &event, NULL );
+}
+
+static void IRAM_ATTR GDO0_ISR(void *args) {
+  uint8_t event = TX_FIFO_GDO0;
+  gpio_intr_disable( CONFIG_CC_GDO0_GPIO );
+  xQueueSendFromISR( tx_isr_queue, &event, NULL );
+}
+
+static void tx_fifo_init(void) {
+  esp_timer_create_args_t timer_args = {
+    .callback = TIMER_ISR,
+    .dispatch_method = ESP_TIMER_ISR,
+    .name="tx_fifo",
+  };
+  esp_timer_create( &timer_args, &hTimer ); 
+
+  gpio_reset_pin( CONFIG_CC_GDO0_GPIO );	// Disconnect GDO0 from UART TX
+  gpio_set_direction( CONFIG_CC_GDO0_GPIO, GPIO_MODE_INPUT );
+  gpio_pulldown_en( CONFIG_CC_GDO0_GPIO );
+  gpio_pullup_dis( CONFIG_CC_GDO0_GPIO );
+
+  tx_isr_queue = xQueueCreate( 32, 1 );
+  gpio_install_isr_service(0);
+}
+
 static void tx_fifo_stop(void) {
   gpio_isr_handler_remove( CONFIG_CC_GDO0_GPIO );
   xQueueReset( tx_isr_queue );
 }
 
-static void tx_fifo_wait(void) {
+static void tx_fifo_begin(void) {
+  tx_state = TX_FIFO_FILL;
+}
+
+static void tx_fifo_end(void) {
+  // Rising edge to detect FIFO empty
+  gpio_isr_handler_add( CONFIG_CC_GDO0_GPIO, GDO0_ISR,  NULL );
+  gpio_set_intr_type( CONFIG_CC_GDO0_GPIO, GPIO_INTR_POSEDGE );
+  gpio_intr_enable( CONFIG_CC_GDO0_GPIO );
+
+  tx_flush();
+  cc_fifo_end();
+  tx_state = TX_FIFO_WAIT;
+}
+
+static void tx_fifo_empty(void) {
   uint8_t data;
   tx_fifo_stop();
   frame_tx_byte( &data );
 }
 
-static uint8_t tx_fifo_send_block(void) {
+static void tx_fifo_abort(void) {
+  tx_fifo_stop();
+  cc_fifo_end();
+  frame_tx_byte( NULL );
+}
+
+static uint8_t tx_fifo_send_block(uint8_t *space) {
   uint8_t done;
 
   uint8_t count;
@@ -380,78 +449,69 @@ static uint8_t tx_fifo_send_block(void) {
     done = frame_tx_byte( &data );
     count = tx_byte( data );
     block--;
-  } while( block && !done && count>4 );
+  } while( block && !done );
+  *space = count;
 
   return done;
 }
 
+static void tx_fifo_send_data(void) {
+  uint8_t done=0;
+  uint8_t space;
+  uint8_t n=0;
+
+  // Send data until we exceed low threshold
+  do {
+    done = tx_fifo_send_block( &space);
+    n++;
+  } while( !done && !gpio_get_level( CONFIG_CC_GDO0_GPIO ) );
+
+  if( done ) {
+    tx_fifo_end();
+  } else {
+    esp_timer_start_once( hTimer, 1000 );
+  }
+}
+
 static void tx_fifo_prime( void ) {
-  // Not clear why but have to send a zero byte to start TX correctly
-  cc_write_fifo( 0x00 );
+  uint8_t buff[4] = {
+    0x00,   // Not clear why but have to send a zero byte to start TX correctly
+    0xFF,   // Now send a BREAK condition
+    0x00,
+    0x00,
+  };
+  cc_write_fifo( buff, sizeof(buff) );
 
-  // Now send a BREAK condition
-  cc_write_fifo( 0xFF );
-  cc_write_fifo( 0x00 );
-  cc_write_fifo( 0x00 );
-
-  // So we can see an interrupt when it falls below threshold
-  // send sufficient data to fill FIFO above threshold
   txBits = 0;
-  while( !gpio_get_level( CONFIG_CC_GDO0_GPIO ) )
-    tx_fifo_send_block();
+  tx_fifo_send_data();
 }
 
 static void tx_fifo_fill(void) {
-  uint8_t done = tx_fifo_send_block();
-
-  if( done ) {
-    tx_flush();
-    cc_fifo_end();
-    tx_state = TX_FIFO_WAIT;
-
-    // Switch to rising edge to detect FIFO empty
-    gpio_set_intr_type( CONFIG_CC_GDO0_GPIO, GPIO_INTR_POSEDGE );
-   }
+  tx_fifo_send_data();
 }
 
 //---------------------------------------------------------------------------------
 
-static void IRAM_ATTR GDO0_ISR(void *args) {
-  gpio_intr_disable( CONFIG_CC_GDO0_GPIO );
-  xQueueSendFromISR( tx_isr_queue, NULL, NULL );
-}
-
-static void tx_fifo_init(void) {
-  gpio_reset_pin( CONFIG_CC_GDO0_GPIO );	// Disconnect GDO0 from UART TX
-  gpio_set_direction( CONFIG_CC_GDO0_GPIO, GPIO_MODE_INPUT );
-  gpio_pulldown_en( CONFIG_CC_GDO0_GPIO );
-  gpio_pullup_dis( CONFIG_CC_GDO0_GPIO );
-
-  tx_isr_queue = xQueueCreate( 32, 0 );
-  gpio_install_isr_service(0);
-}
-
 static void tx_fifo_start(void) {
-  // Falling edge for FIFO low
-  gpio_set_intr_type( CONFIG_CC_GDO0_GPIO, GPIO_INTR_NEGEDGE );
-
+  tx_fifo_begin();
   tx_fifo_prime();
-  tx_state = TX_FIFO_FILL;
-
-  gpio_isr_handler_add( CONFIG_CC_GDO0_GPIO, GDO0_ISR,  NULL );
 }
 
 static void tx_fifo_work(void) {
-  if( xQueueReceive( tx_isr_queue, NULL, 0 )){
+  uint8_t event;
+  if( xQueueReceive( tx_isr_queue, &event, 0 )){
     DEBUG_FRAME(0);
-    led_off(LED_TX);
-    switch(tx_state) {
-      case TX_FIFO_FILL:  tx_fifo_fill();  break;
-      case TX_FIFO_WAIT:  tx_fifo_wait();  break;
+    if( event==TX_FIFO_GDO0 && tx_state==TX_FIFO_FILL ) {
+      tx_fifo_abort();
+    } else {
+      led_off(LED_TX);
+      switch(tx_state) {
+        case TX_FIFO_FILL:  tx_fifo_fill();  break;
+        case TX_FIFO_WAIT:  tx_fifo_empty(); break;
+      }
+      led_on(LED_TX);
     }
-    gpio_intr_enable( CONFIG_CC_GDO0_GPIO );
     DEBUG_FRAME(1);
-    led_on(LED_TX);
   }
 }
 
@@ -524,6 +584,9 @@ void frame_tx_start( uint8_t *raw, uint8_t nRaw ) {
 
 uint8_t frame_tx_byte(uint8_t *byte) {
   uint8_t done = 0;
+
+  if( byte==NULL )  // Abort signalled
+    txFrm.state = FRM_TX_DONE;
 
   switch( txFrm.state ) {
   case FRM_TX_IDLE:
