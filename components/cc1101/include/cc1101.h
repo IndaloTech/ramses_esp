@@ -22,7 +22,7 @@ extern void cc_enter_idle_mode(void);
 extern void cc_enter_rx_mode(void);
 extern void cc_enter_tx_mode(void);
 
-extern uint8_t cc_write_fifo(uint8_t b);
+extern uint8_t cc_write_fifo( uint8_t *b, uint8_t n );
 extern void cc_fifo_end(void);
 
 extern void cc_init(void);

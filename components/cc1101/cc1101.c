@@ -61,8 +61,8 @@ static bool spi_write_byte(uint8_t *status, uint8_t* Dataout, size_t DataLength 
   if ( DataLength > 0 ) {
     spi_transaction_t SPITransaction = {
       .length = DataLength * 8,
-	  .tx_buffer = Dataout,
-	  .rx_buffer = status
+      .tx_buffer = Dataout,
+      .rx_buffer = status
 	};
 
 	spi_device_transmit( cc_handle, &SPITransaction );
@@ -114,6 +114,19 @@ static uint8_t cc_write( uint8_t addr, uint8_t b ) {
   return result;
 }
 
+static uint8_t cc_write_burst( uint8_t addr, uint8_t *b, uint8_t n ) {
+  uint8_t result;
+  uint8_t i;
+
+  uint8_t out[17] = { addr|CC_BURST };
+  for( i=0 ; i<n ; i++ )
+    out[i+1] = b[i];
+
+  spi_write_byte( &result, out, n+1 );
+
+  return result;
+}
+
 uint8_t cc_strobe( uint8_t cmd )
 {
   uint8_t result;
@@ -123,8 +136,8 @@ uint8_t cc_strobe( uint8_t cmd )
   return result;
 }
 
-uint8_t cc_write_fifo(uint8_t b) {
-  uint8_t result = cc_write( CC_FIFO, b );
+uint8_t cc_write_fifo( uint8_t *b, uint8_t n ) {
+  uint8_t result = cc_write_burst( CC_FIFO, b, n );
   return result & 0x0F;	// TX fifo space
 }
 
@@ -205,7 +218,7 @@ void cc_init(void) {
   for ( i=0 ; i<len ; i++ )
     cc_write( i, param[i] );
 
-  cc_write( CC_FIFOTHR, ( param[CC_FIFOTHR]&0xF0 )+14 );	  // TX Fifo Threshold 5
+  cc_write( CC_FIFOTHR, ( param[CC_FIFOTHR]&0x0F ) );	  // TX Fifo Threshold 5
 
   len = cc_pa_get( param );
   for ( i=0 ; i<len ; i++ )
