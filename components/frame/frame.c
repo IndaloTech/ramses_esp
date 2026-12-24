@@ -188,11 +188,11 @@ void frame_rx_byte( uint8_t b ) {
       rxFrm.raw = msg_rx_start();
       if( rxFrm.raw ) {
         rxFrm.nRaw = rxFrm.raw[0];
-	    rxFrm.state  = FRM_RX_MESSAGE;
+        rxFrm.state  = FRM_RX_MESSAGE;
         DEBUG_FRAME(1);
         led_on(LED_RX);
-	  }
-	}
+      }
+    }
     break;
 
   case FRM_RX_MESSAGE:
@@ -202,6 +202,13 @@ void frame_rx_byte( uint8_t b ) {
     } else {
       ESP_LOGD( TAG, "RX: raw[%d]=%02x",rxFrm.nBytes, b );
       rxFrm.raw[rxFrm.nBytes++] = b;
+
+      if( rxFrm.nBytes==10 ) {
+        uint8_t rssi;
+        rssi = cc_read_rssi();
+        ESP_LOGI( TAG, "RX: rssi=%3d",rssi );
+        msg_rx_rssi( rssi );
+      }
 
       if( !manchester_code_valid( b ) ) {
         rxFrm.state = FRM_RX_ABORT;
@@ -239,7 +246,6 @@ static void frame_rx_done(void) {
   // Reset rxFrm as quickly as possible after collision can pick up new frame header
   uint8_t nBytes = rxFrm.nBytes;
   uint8_t msgErr = rxFrm.msgErr;
-  uint8_t rssi;
 
   DEBUG_FRAME(0);
   led_off(LED_RX);
@@ -249,9 +255,6 @@ static void frame_rx_done(void) {
   led_on(LED_RX);
 
   // Now tell message about the end of frame
-  rssi = cc_read_rssi();
-  ESP_LOGI( TAG, "RX: rssi=%3d",rssi );
-  msg_rx_rssi( rssi );
   msg_rx_end(nBytes,msgErr);
 
   last_frm = frm_time();
